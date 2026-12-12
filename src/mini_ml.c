@@ -225,7 +225,8 @@ static void allocate_memory(void) {
                   layer_idx);
           return;
         }
-        matrix_fill_random(model->weights[layer_idx], -0.20, 1.0);
+        double limit = sqrt(6.0 / (double)input_size);
+        matrix_fill_random(model->weights[layer_idx], -limit, limit);
       }
 
       if (model->biases[layer_idx] == NULL) {
