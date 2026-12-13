@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "matrix.h"
 #include "mini_ml.h"
@@ -26,21 +27,142 @@ double sigmoid_derivative(double x) {
   return (aux * (1.0 - aux));
 }
 
+static inline void apply_relu(const matrix *src, matrix *dst) {
+  const size_t total = (size_t)src->rows * src->cols;
+  const double *s = src->data;
+  double *d = dst->data;
+
+  for (size_t i = 0; i < total; i++) {
+    double val = s[i];
+    d[i] = (val > 0.0) ? val : 0.0;
+  }
+}
+
+static inline void apply_sigmoid(const matrix *src, matrix *dst) {
+  const size_t total = (size_t)src->rows * src->cols;
+  const double *s = src->data;
+  double *d = dst->data;
+
+  for (size_t i = 0; i < total; i++) {
+    d[i] = 1.0 / (1.0 + exp(-s[i]));
+  }
+}
+
+static inline void compute_dZ_relu(const matrix *delta, const matrix *Z,
+                                   matrix *dZ) {
+  const size_t total = (size_t)Z->rows * Z->cols;
+  const double *restrict p_delta = delta->data;
+  const double *restrict p_Z = Z->data;
+  double *restrict p_dZ = dZ->data;
+
+  for (size_t i = 0; i < total; i++) {
+    double deriv = (p_Z[i] > 0.0) ? 1.0 : 0.0;
+    p_dZ[i] = p_delta[i] * deriv;
+  }
+}
+
+static inline void compute_dZ_sigmoid(const matrix *delta, const matrix *Z,
+                                      matrix *dZ) {
+  const size_t total = (size_t)Z->rows * Z->cols;
+  const double *restrict p_delta = delta->data;
+  const double *restrict p_Z = Z->data;
+  double *restrict p_dZ = dZ->data;
+
+  for (size_t i = 0; i < total; i++) {
+    double sig = 1.0 / (1.0 + exp(-p_Z[i]));
+    double deriv = sig * (1.0 - sig);
+    if (!isfinite(deriv)) {
+      deriv = 0.0;
+    }
+    p_dZ[i] = p_delta[i] * deriv;
+  }
+}
+
+static inline void compute_db(const matrix *dZ, matrix *db) {
+  const uint32_t rows = dZ->rows;
+  const uint32_t cols = dZ->cols;
+  const double *restrict p_dZ = dZ->data;
+  double *restrict p_db = db->data;
+
+  memset(p_db, 0, (size_t)cols * sizeof(double));
+
+  for (uint32_t r = 0; r < rows; r++) {
+    const size_t offset = (size_t)r * cols;
+    for (uint32_t c = 0; c < cols; c++) {
+      p_db[c] += p_dZ[offset + c];
+    }
+  }
+}
+
 // Funciones de perdida
+static double compute_mse_and_derivative(const matrix *y_true,
+                                         const matrix *y_pred, matrix *deriv) {
+  const size_t total = (size_t)y_true->rows * y_true->cols;
+  const double *restrict p_true = y_true->data;
+  const double *restrict p_pred = y_pred->data;
+  double *restrict p_deriv = deriv->data;
+
+  double total_loss = 0.0;
+  const double scale = 2.0 / (double)total;
+
+  for (size_t i = 0; i < total; i++) {
+    double diff = p_pred[i] - p_true[i];
+    total_loss += diff * diff;
+    p_deriv[i] = scale * diff;
+  }
+
+  return total_loss / (double)total;
+}
+
+static double compute_bce_and_derivative(const matrix *y_true,
+                                         const matrix *y_pred, matrix *deriv) {
+  const size_t total = (size_t)y_true->rows * y_true->cols;
+  const double *restrict p_true = y_true->data;
+  const double *restrict p_pred = y_pred->data;
+  double *restrict p_deriv = deriv->data;
+
+  const double epsilon = 1e-15;
+  const double scale = 1.0 / (double)total;
+  double total_loss = 0.0;
+
+  for (size_t i = 0; i < total; i++) {
+    double yt = p_true[i];
+    double yp = p_pred[i];
+
+    if (yp < epsilon) {
+      yp = epsilon;
+    }
+    if (yp > 1.0 - epsilon) {
+      yp = 1.0 - epsilon;
+    }
+
+    total_loss += yt * log(yp) + (1.0 - yt) * log(1.0 - yp);
+
+    double denom = yp * (1.0 - yp);
+    if (denom < epsilon) {
+      denom = epsilon;
+    }
+
+    p_deriv[i] = scale * ((yp - yt) / denom);
+  }
+
+  return -total_loss / (double)total;
+}
+
 double mean_squared_error(matrix *y_true, matrix *y_pred) {
   if (y_true == NULL || y_pred == NULL) {
     return 0.0;
   }
+  const size_t total = (size_t)y_true->rows * y_true->cols;
+  const double *restrict p_true = y_true->data;
+  const double *restrict p_pred = y_pred->data;
   double loss = 0.0;
-  uint32_t size = matrix_size(y_true);
-  for (size_t idx = 0; idx < y_true->rows; idx++) {
-    for (size_t idy = 0; idy < y_true->cols; idy++) {
-      double error =
-          matrix_get(y_pred, idx, idy) - matrix_get(y_true, idx, idy);
-      loss += error * error;
-    }
+
+  for (size_t i = 0; i < total; i++) {
+    double diff = p_pred[i] - p_true[i];
+    loss += diff * diff;
   }
-  return loss / (double)size;
+  return loss / (double)total;
 }
 
 matrix *mean_squared_error_derivative(matrix *y_true, matrix *y_pred) {
@@ -51,14 +173,7 @@ matrix *mean_squared_error_derivative(matrix *y_true, matrix *y_pred) {
   if (derivative == NULL) {
     return NULL;
   }
-  const double scale = 2.0 / (double)matrix_size(y_true);
-  for (size_t idx = 0; idx < y_true->rows; idx++) {
-    for (size_t idy = 0; idy < y_true->cols; idy++) {
-      double value =
-          scale * (matrix_get(y_pred, idx, idy) - matrix_get(y_true, idx, idy));
-      matrix_set(derivative, idx, idy, value);
-    }
-  }
+  compute_mse_and_derivative(y_true, y_pred, derivative);
   return derivative;
 }
 
@@ -66,55 +181,36 @@ double binary_cross_entropy(matrix *y_true, matrix *y_pred) {
   if (y_true == NULL || y_pred == NULL) {
     return 0.0;
   }
+  const size_t total = (size_t)y_true->rows * y_true->cols;
+  const double *restrict p_true = y_true->data;
+  const double *restrict p_pred = y_pred->data;
   const double epsilon = 1e-15;
-
   double loss = 0.0;
-  for (size_t i = 0; i < y_true->rows; i++) {
-    for (size_t j = 0; j < y_true->cols; j++) {
-      double y_t = matrix_get(y_true, i, j);
-      double y_p = matrix_get(y_pred, i, j);
-      if (y_p < epsilon) {
-        y_p = epsilon;
-      }
-      if (y_p > 1.0 - epsilon) {
-        y_p = 1.0 - epsilon;
-      }
 
-      loss += y_t * log(y_p) + (1.0 - y_t) * log(1.0 - y_p);
+  for (size_t i = 0; i < total; i++) {
+    double yt = p_true[i];
+    double yp = p_pred[i];
+    if (yp < epsilon) {
+      yp = epsilon;
     }
+    if (yp > 1.0 - epsilon) {
+      yp = 1.0 - epsilon;
+    }
+    loss += yt * log(yp) + (1.0 - yt) * log(1.0 - yp);
   }
 
-  return -loss / (double)matrix_size(y_true);
+  return -loss / (double)total;
 }
 
 matrix *binary_cross_entropy_derivative(matrix *y_true, matrix *y_pred) {
   if (y_true == NULL || y_pred == NULL) {
     return NULL;
   }
-  const double epsilon = 1e-15;
   matrix *derivative = matrix_create(y_true->rows, y_true->cols);
   if (derivative == NULL) {
     return NULL;
   }
-  const double scale = 1.0 / (double)matrix_size(y_true);
-  for (size_t idx = 0; idx < y_true->rows; idx++) {
-    for (size_t idy = 0; idy < y_true->cols; idy++) {
-      double y_t = matrix_get(y_true, idx, idy);
-      double y_p = matrix_get(y_pred, idx, idy);
-      if (y_p < epsilon) {
-        y_p = epsilon;
-      }
-      if (y_p > 1.0 - epsilon) {
-        y_p = 1.0 - epsilon;
-      }
-      double denom = y_p * (1.0 - y_p);
-      if (denom < epsilon) {
-        denom = epsilon;
-      }
-      double value = scale * ((y_p - y_t) / denom);
-      matrix_set(derivative, idx, idy, value);
-    }
-  }
+  compute_bce_and_derivative(y_true, y_pred, derivative);
   return derivative;
 }
 
@@ -300,15 +396,14 @@ static matrix *model_forward(matrix *X) {
 
     pre_activation[layer_idx] = z;
     matrix *activated = matrix_create(z->rows, z->cols);
-    if (activated == NULL || !matrix_copy(z, activated)) {
-      matrix_free(activated);
+    if (activated == NULL) {
       return NULL;
     }
 
     if (model->conf->activations[layer_idx] == RELU) {
-      matrix_apply_function(activated, relu);
+      apply_relu(z, activated);
     } else if (model->conf->activations[layer_idx] == SIGMOID) {
-      matrix_apply_function(activated, sigmoid);
+      apply_sigmoid(z, activated);
     } else {
       fprintf(stderr, "Error: Función de activación desconocida.\n");
     }
@@ -330,15 +425,9 @@ static double model_loss(matrix *y_true, matrix *y_pred,
 
   double loss = 0.0;
   if (train_conf->loss_function == MEAN_SQUARED_ERROR) {
-    loss = mean_squared_error(y_true, y_pred);
-    matrix *derivative = mean_squared_error_derivative(y_true, y_pred);
-    matrix_copy(derivative, loss_derivative);
-    matrix_free(derivative);
+    loss = compute_mse_and_derivative(y_true, y_pred, loss_derivative);
   } else if (train_conf->loss_function == BINARY_CROSS_ENTROPY) {
-    loss = binary_cross_entropy(y_true, y_pred);
-    matrix *derivative = binary_cross_entropy_derivative(y_true, y_pred);
-    matrix_copy(derivative, loss_derivative);
-    matrix_free(derivative);
+    loss = compute_bce_and_derivative(y_true, y_pred, loss_derivative);
   } else {
     fprintf(stderr, "Error: Función de pérdida desconocida.\n");
     return -1.0;
@@ -373,19 +462,12 @@ static void model_backward(matrix *loss_derivative) {
       return;
     }
 
-    for (uint32_t row = 0; row < z->rows; row++) {
-      for (uint32_t col = 0; col < z->cols; col++) {
-        double derivative =
-            train_conf->model->conf->activations[layer_idx] == RELU
-                ? relu_derivative(matrix_get(z, row, col))
-                : sigmoid_derivative(matrix_get(z, row, col));
-        if (!isfinite(derivative)) {
-          derivative = 0.0;
-        }
-        double value = matrix_get(loss_derivative, row, col) * derivative;
-        matrix_set(dZ, row, col, value);
-      }
+    if (train_conf->model->conf->activations[layer_idx] == RELU) {
+      compute_dZ_relu(loss_derivative, z, dZ);
+    } else {
+      compute_dZ_sigmoid(loss_derivative, z, dZ);
     }
+
     matrix *layer_input = layer_idx == 0 ? train_conf->X : out[layer_idx - 1];
     matrix *input_transposed =
         matrix_create(layer_input->cols, layer_input->rows);
@@ -402,13 +484,8 @@ static void model_backward(matrix *loss_derivative) {
 
     matrix_free(dbs[layer_idx]);
     dbs[layer_idx] = matrix_create(1, dZ->cols);
-    for (size_t j = 0; j < dZ->cols; j++) {
-      double sum = 0.0;
-      for (size_t i = 0; i < dZ->rows; i++) {
-        sum += matrix_get(dZ, i, j);
-      }
-      matrix_set(dbs[layer_idx], 0, j, sum);
-    }
+    compute_db(dZ, dbs[layer_idx]);
+
     matrix_free(input_transposed);
 
     if (layer_idx > 0) {
@@ -442,11 +519,11 @@ static void model_backward(matrix *loss_derivative) {
 
 static inline void sgd_update_inplace(matrix *param, const matrix *grad,
                                       double lr) {
-  const uint32_t total = param->rows * param->cols;
-  double *__restrict p = param->data;
-  const double *__restrict g = grad->data;
+  const size_t total = (size_t)param->rows * param->cols;
+  double *restrict p = param->data;
+  const double *restrict g = grad->data;
 
-  for (uint32_t i = 0; i < total; i++) {
+  for (size_t i = 0; i < total; i++) {
     p[i] -= lr * g[i];
   }
 }
@@ -573,9 +650,9 @@ matrix *model_predict(model_t *my_model, matrix *X) {
     }
 
     if (my_model->conf->activations[layer_idx] == RELU) {
-      matrix_apply_function(output, relu);
+      apply_relu(output, output);
     } else {
-      matrix_apply_function(output, sigmoid);
+      apply_sigmoid(output, output);
     }
 
     if (previous_output != NULL) {

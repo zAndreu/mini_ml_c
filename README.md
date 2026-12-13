@@ -20,6 +20,10 @@ sin depender de librerías externas de machine learning.
 - Activaciones ReLU y sigmoid.
 - Pérdidas MSE y binary cross-entropy.
 - Retropropagación mediante gradientes de pesos y sesgos.
+- Cálculo directo de pérdidas y sus derivadas durante el entrenamiento para
+  reducir asignaciones temporales.
+- Rutas internas optimizadas para activaciones, gradientes y actualización de
+  parámetros mediante recorridos lineales sobre los buffers alineados.
 - Optimizador SGD implementado.
 - Ejemplos de regresión lineal, regresión lineal múltiple, clasificación
   logística y XOR.
