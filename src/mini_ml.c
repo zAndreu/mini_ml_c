@@ -9,11 +9,20 @@
 #include "mini_ml.h"
 
 static training_conf_t *train_conf = NULL;
-static matrix **out = NULL;
-static matrix **pre_activation = NULL;
-static matrix **dWs = NULL;
-static matrix **dbs = NULL;
+static matrix **out = NULL;               // Salidas de cada capa (A_l)
+static matrix **pre_activation = NULL;    // Pre-activaciones de cada capa (Z_l)
+static matrix **dWs = NULL;               // Gradientes de pesos
+static matrix **dbs = NULL;               // Gradientes de sesgos
+static matrix **dZs = NULL;               // Deltas de error por capa
+static matrix **transposed_inputs = NULL; // Entradas transpuestas para dW
+static matrix **transposed_weights =
+    NULL;                      // Pesos transpuestos para propagación
+static matrix **deltas = NULL; // Búfer doble para propagación hacia atrás
+static matrix *loss_derivative_buf =
+    NULL; // Búfer reservado para derivada de pérdida
+
 static size_t buffer_layers = 0;
+static uint32_t buffer_batch_size = 0;
 
 // Funciones de activacion
 double relu(double x) { return (x > 0.0) ? x : 0.0; }
@@ -29,8 +38,8 @@ double sigmoid_derivative(double x) {
 
 static inline void apply_relu(const matrix *src, matrix *dst) {
   const size_t total = (size_t)src->rows * src->cols;
-  const double *s = src->data;
-  double *d = dst->data;
+  const double *restrict s = src->data;
+  double *restrict d = dst->data;
 
   for (size_t i = 0; i < total; i++) {
     double val = s[i];
@@ -40,8 +49,8 @@ static inline void apply_relu(const matrix *src, matrix *dst) {
 
 static inline void apply_sigmoid(const matrix *src, matrix *dst) {
   const size_t total = (size_t)src->rows * src->cols;
-  const double *s = src->data;
-  double *d = dst->data;
+  const double *restrict s = src->data;
+  double *restrict d = dst->data;
 
   for (size_t i = 0; i < total; i++) {
     d[i] = 1.0 / (1.0 + exp(-s[i]));
@@ -215,24 +224,48 @@ matrix *binary_cross_entropy_derivative(matrix *y_true, matrix *y_pred) {
 }
 
 static void free_buffers(void) {
-  for (size_t layer_idx = 0; layer_idx < buffer_layers; layer_idx++) {
-    if (out != NULL && out[layer_idx] != NULL) {
-      matrix_free(out[layer_idx]);
-      out[layer_idx] = NULL;
-    }
-    if (pre_activation != NULL && pre_activation[layer_idx] != NULL) {
-      matrix_free(pre_activation[layer_idx]);
-      pre_activation[layer_idx] = NULL;
-    }
-    if (dWs != NULL && dWs[layer_idx] != NULL) {
-      matrix_free(dWs[layer_idx]);
-      dWs[layer_idx] = NULL;
-    }
-    if (dbs != NULL && dbs[layer_idx] != NULL) {
-      matrix_free(dbs[layer_idx]);
-      dbs[layer_idx] = NULL;
+  if (buffer_layers > 0) {
+    for (size_t l = 0; l < buffer_layers; l++) {
+      if (out != NULL && out[l] != NULL) {
+        matrix_free(out[l]);
+      }
+      if (pre_activation != NULL && pre_activation[l] != NULL) {
+        matrix_free(pre_activation[l]);
+      }
+      if (dWs != NULL && dWs[l] != NULL) {
+        matrix_free(dWs[l]);
+      }
+      if (dbs != NULL && dbs[l] != NULL) {
+        matrix_free(dbs[l]);
+      }
+      if (dZs != NULL && dZs[l] != NULL) {
+        matrix_free(dZs[l]);
+      }
+      if (transposed_inputs != NULL && transposed_inputs[l] != NULL) {
+        matrix_free(transposed_inputs[l]);
+      }
+      if (transposed_weights != NULL && transposed_weights[l] != NULL) {
+        matrix_free(transposed_weights[l]);
+      }
     }
   }
+
+  if (deltas != NULL) {
+    if (deltas[0] != NULL) {
+      matrix_free(deltas[0]);
+    }
+    if (deltas[1] != NULL) {
+      matrix_free(deltas[1]);
+    }
+    free(deltas);
+    deltas = NULL;
+  }
+
+  if (loss_derivative_buf != NULL) {
+    matrix_free(loss_derivative_buf);
+    loss_derivative_buf = NULL;
+  }
+
   if (out != NULL) {
     free(out);
     out = NULL;
@@ -249,95 +282,171 @@ static void free_buffers(void) {
     free(dbs);
     dbs = NULL;
   }
+  if (dZs != NULL) {
+    free(dZs);
+    dZs = NULL;
+  }
+  if (transposed_inputs != NULL) {
+    free(transposed_inputs);
+    transposed_inputs = NULL;
+  }
+  if (transposed_weights != NULL) {
+    free(transposed_weights);
+    transposed_weights = NULL;
+  }
+
   buffer_layers = 0;
+  buffer_batch_size = 0;
 }
 
-static bool allocate_buffers(size_t layer_count) {
-  if (buffer_layers == layer_count && out != NULL) {
+static bool allocate_buffers(size_t layer_count, uint32_t batch_size) {
+  if (buffer_layers == layer_count && buffer_batch_size == batch_size &&
+      out != NULL) {
     return true;
   }
 
   free_buffers();
+
+  if (train_conf == NULL || train_conf->model == NULL ||
+      train_conf->model->conf == NULL) {
+    return false;
+  }
+
+  model_conf_t *conf = train_conf->model->conf;
+
   out = calloc(layer_count, sizeof(*out));
   pre_activation = calloc(layer_count, sizeof(*pre_activation));
   dWs = calloc(layer_count, sizeof(*dWs));
   dbs = calloc(layer_count, sizeof(*dbs));
-  if (out == NULL || pre_activation == NULL || dWs == NULL || dbs == NULL) {
+  dZs = calloc(layer_count, sizeof(*dZs));
+  transposed_inputs = calloc(layer_count, sizeof(*transposed_inputs));
+  transposed_weights = calloc(layer_count, sizeof(*transposed_weights));
+
+  if (!out || !pre_activation || !dWs || !dbs || !dZs || !transposed_inputs ||
+      !transposed_weights) {
     free_buffers();
     return false;
   }
+
+  uint32_t max_layer_dim = 0;
+  for (size_t i = 0; i < conf->num_layers; i++) {
+    if (conf->layers[i] > max_layer_dim) {
+      max_layer_dim = conf->layers[i];
+    }
+  }
+
+  deltas = calloc(2, sizeof(*deltas));
+  if (!deltas) {
+    free_buffers();
+    return false;
+  }
+
+  deltas[0] = matrix_create(batch_size, max_layer_dim);
+  deltas[1] = matrix_create(batch_size, max_layer_dim);
+  loss_derivative_buf =
+      matrix_create(batch_size, conf->layers[conf->num_layers - 1]);
+
+  if (!deltas[0] || !deltas[1] || !loss_derivative_buf) {
+    free_buffers();
+    return false;
+  }
+
+  for (size_t l = 0; l < layer_count; l++) {
+    uint32_t in_dim = conf->layers[l];
+    uint32_t out_dim = conf->layers[l + 1];
+
+    out[l] = matrix_create(batch_size, out_dim);
+    pre_activation[l] = matrix_create(batch_size, out_dim);
+    dWs[l] = matrix_create(in_dim, out_dim);
+    dbs[l] = matrix_create(1, out_dim);
+    dZs[l] = matrix_create(batch_size, out_dim);
+    transposed_inputs[l] = matrix_create(in_dim, batch_size);
+    transposed_weights[l] = matrix_create(out_dim, in_dim);
+
+    if (!out[l] || !pre_activation[l] || !dWs[l] || !dbs[l] || !dZs[l] ||
+        !transposed_inputs[l] || !transposed_weights[l]) {
+      free_buffers();
+      return false;
+    }
+  }
+
   buffer_layers = layer_count;
+  buffer_batch_size = batch_size;
   return true;
 }
 
-static void allocate_memory(void) {
-  if (train_conf == NULL) {
-    fprintf(stderr,
-            "Error: No se estableció una configuración de entrenamiento.\n");
-    return;
+static bool allocate_memory(void) {
+  if (train_conf == NULL || train_conf->model == NULL ||
+      train_conf->X == NULL) {
+    fprintf(
+        stderr,
+        "Error: No se estableció una configuración de entrenamiento válida.\n");
+    return false;
   }
 
-  if (train_conf->model == NULL) {
-    return;
-  }
-
-  if (train_conf->model->conf == NULL ||
-      train_conf->model->conf->num_layers < 2) {
+  model_t *model = train_conf->model;
+  if (model->conf == NULL || model->conf->num_layers < 2) {
     fprintf(stderr, "Error: Configuración de modelo inválida para la "
                     "asignación de memoria.\n");
-    return;
+    return false;
   }
 
-  size_t layer_count = train_conf->model->conf->num_layers - 1;
-  if (!allocate_buffers(layer_count)) {
-    fprintf(stderr, "Error: No se pudo asignar la memoria para los buffers de "
-                    "trabajo del modelo.\n");
-    return;
+  size_t layer_count = model->conf->num_layers - 1;
+  uint32_t batch_size = train_conf->X->rows;
+
+  if (!allocate_buffers(layer_count, batch_size)) {
+    fprintf(
+        stderr,
+        "Error: No se pudo asignar la memoria para los buffers del modelo.\n");
+    return false;
   }
 
-  if (train_conf->model->weights == NULL || train_conf->model->biases == NULL) {
-    model_t *model = train_conf->model;
+  if (model->weights == NULL || model->biases == NULL) {
     if (model->weights == NULL) {
       model->weights = calloc(layer_count, sizeof(matrix *));
     }
     if (model->biases == NULL) {
       model->biases = calloc(layer_count, sizeof(matrix *));
     }
-    if (model->weights == NULL || model->biases == NULL) {
-      fprintf(stderr, "Error: No se pudo asignar memoria para los pesos y "
-                      "sesgos del modelo.\n");
-      return;
-    }
-    for (size_t layer_idx = 0; layer_idx < layer_count; layer_idx++) {
-      uint32_t input_size = model->conf->layers[layer_idx];
-      uint32_t output_size = model->conf->layers[layer_idx + 1];
 
-      if (model->weights[layer_idx] == NULL) {
-        model->weights[layer_idx] = matrix_create(input_size, output_size);
-        if (model->weights[layer_idx] == NULL) {
+    if (model->weights == NULL || model->biases == NULL) {
+      fprintf(stderr,
+              "Error: No se pudo asignar memoria para los parámetros.\n");
+      return false;
+    }
+
+    for (size_t l = 0; l < layer_count; l++) {
+      uint32_t in_dim = model->conf->layers[l];
+      uint32_t out_dim = model->conf->layers[l + 1];
+
+      if (model->weights[l] == NULL) {
+        model->weights[l] = matrix_create(in_dim, out_dim);
+        if (model->weights[l] == NULL) {
           fprintf(stderr,
                   "Error: No se pudo asignar memoria para la matriz de pesos "
                   "de la capa %zu.\n",
-                  layer_idx);
-          return;
+                  l);
+          return false;
         }
-        double limit = sqrt(6.0 / (double)input_size);
-        matrix_fill_random(model->weights[layer_idx], -limit, limit);
+        double limit = sqrt(6.0 / (double)in_dim);
+        matrix_fill_random(model->weights[l], -limit, limit);
       }
 
-      if (model->biases[layer_idx] == NULL) {
-        model->biases[layer_idx] = matrix_create(1, output_size);
-        if (model->biases[layer_idx] == NULL) {
+      if (model->biases[l] == NULL) {
+        model->biases[l] = matrix_create(1, out_dim);
+        if (model->biases[l] == NULL) {
           fprintf(stderr,
                   "Error: No se pudo asignar memoria para la matriz de sesgos "
                   "de la capa %zu.\n",
-                  layer_idx);
-          return;
+                  l);
+          return false;
         }
-        matrix_fill(model->biases[layer_idx], 0.0);
+        matrix_fill(model->biases[l], 0.0);
       }
     }
   }
+
+  return true;
 }
 
 void training_config(training_conf_t *config) {
@@ -355,61 +464,27 @@ void training_config(training_conf_t *config) {
 
 static matrix *model_forward(matrix *X) {
   if (train_conf == NULL || train_conf->model == NULL || X == NULL) {
-    fprintf(stderr,
-            "Error: No se puede realizar la predicción sin una configuración "
-            "de entrenamiento válida, un modelo válido o datos de entrada.\n");
     return NULL;
   }
 
   model_t *model = train_conf->model;
-  if (model->conf == NULL || model->conf->num_layers < 2) {
-    fprintf(stderr,
-            "Error: Configuración de modelo inválida para la predicción.\n");
-    return NULL;
-  }
-
   size_t layer_count = model->conf->num_layers - 1;
-  if (!allocate_buffers(layer_count)) {
-    fprintf(stderr, "Error: No se pudo asignar la memoria para los buffers de "
-                    "trabajo del modelo.\n");
-    return NULL;
-  }
-
-  for (size_t layer_idx = 0; layer_idx < layer_count; layer_idx++) {
-    matrix_free(out[layer_idx]);
-    matrix_free(pre_activation[layer_idx]);
-    out[layer_idx] = NULL;
-    pre_activation[layer_idx] = NULL;
-  }
-
   matrix *current_input = X;
 
-  for (size_t layer_idx = 0; layer_idx < layer_count; layer_idx++) {
-    matrix *z =
-        matrix_create(current_input->rows, model->weights[layer_idx]->cols);
-    if (z == NULL ||
-        !matrix_mult(current_input, model->weights[layer_idx], z) ||
-        !matrix_add_row_vector(z, model->biases[layer_idx])) {
-      matrix_free(z);
-      return NULL;
-    }
+  for (size_t l = 0; l < layer_count; l++) {
+    matrix_mult(current_input, model->weights[l], pre_activation[l]);
+    matrix_add_row_vector(pre_activation[l], model->biases[l]);
 
-    pre_activation[layer_idx] = z;
-    matrix *activated = matrix_create(z->rows, z->cols);
-    if (activated == NULL) {
-      return NULL;
-    }
-
-    if (model->conf->activations[layer_idx] == RELU) {
-      apply_relu(z, activated);
-    } else if (model->conf->activations[layer_idx] == SIGMOID) {
-      apply_sigmoid(z, activated);
+    if (model->conf->activations[l] == RELU) {
+      apply_relu(pre_activation[l], out[l]);
+    } else if (model->conf->activations[l] == SIGMOID) {
+      apply_sigmoid(pre_activation[l], out[l]);
     } else {
       fprintf(stderr, "Error: Función de activación desconocida.\n");
+      return NULL;
     }
 
-    current_input = activated;
-    out[layer_idx] = activated;
+    current_input = out[l];
   }
 
   return current_input;
@@ -436,84 +511,38 @@ static double model_loss(matrix *y_true, matrix *y_pred,
   return loss;
 }
 
-static void model_backward(matrix *loss_derivative) {
+static void model_backward(matrix *loss_deriv) {
   if (train_conf == NULL || train_conf->model == NULL) {
-    fprintf(stderr,
-            "Error: No se puede realizar la retropropagación sin una "
-            "configuración de entrenamiento válida o un modelo válido.\n");
     return;
   }
 
-  if (loss_derivative == NULL || train_conf->model->conf == NULL ||
-      train_conf->model->conf->num_layers < 2) {
-    fprintf(
-        stderr,
-        "Error: Configuración de modelo inválida para la retropropagación.\n");
-    return;
-  }
+  model_t *model = train_conf->model;
+  size_t layer_count = model->conf->num_layers - 1;
+  matrix *current_delta = loss_deriv;
 
-  size_t layer_count = train_conf->model->conf->num_layers - 1;
-  bool owns_loss_derivative = false;
-  for (size_t layer_idx = layer_count; layer_idx-- > 0;) {
-    matrix *current_weight = train_conf->model->weights[layer_idx];
-    matrix *z = pre_activation[layer_idx];
-    matrix *dZ = matrix_create(loss_derivative->rows, loss_derivative->cols);
-    if (dZ == NULL) {
-      return;
-    }
+  for (size_t l = layer_count; l-- > 0;) {
+    matrix *W = model->weights[l];
+    matrix *Z = pre_activation[l];
+    matrix *dZ = dZs[l];
 
-    if (train_conf->model->conf->activations[layer_idx] == RELU) {
-      compute_dZ_relu(loss_derivative, z, dZ);
+    if (model->conf->activations[l] == RELU) {
+      compute_dZ_relu(current_delta, Z, dZ);
     } else {
-      compute_dZ_sigmoid(loss_derivative, z, dZ);
+      compute_dZ_sigmoid(current_delta, Z, dZ);
     }
 
-    matrix *layer_input = layer_idx == 0 ? train_conf->X : out[layer_idx - 1];
-    matrix *input_transposed =
-        matrix_create(layer_input->cols, layer_input->rows);
-    if (input_transposed == NULL ||
-        !matrix_transpose(layer_input, input_transposed)) {
-      matrix_free(input_transposed);
-      matrix_free(dZ);
-      return;
+    matrix *layer_input = (l == 0) ? train_conf->X : out[l - 1];
+    matrix_transpose(layer_input, transposed_inputs[l]);
+    matrix_mult(transposed_inputs[l], dZ, dWs[l]);
+
+    compute_db(dZ, dbs[l]);
+
+    if (l > 0) {
+      matrix_transpose(W, transposed_weights[l]);
+      matrix *next_delta = (current_delta == deltas[0]) ? deltas[1] : deltas[0];
+      matrix_mult(dZ, transposed_weights[l], next_delta);
+      current_delta = next_delta;
     }
-
-    matrix_free(dWs[layer_idx]);
-    dWs[layer_idx] = matrix_create(input_transposed->rows, dZ->cols);
-    matrix_mult(input_transposed, dZ, dWs[layer_idx]);
-
-    matrix_free(dbs[layer_idx]);
-    dbs[layer_idx] = matrix_create(1, dZ->cols);
-    compute_db(dZ, dbs[layer_idx]);
-
-    matrix_free(input_transposed);
-
-    if (layer_idx > 0) {
-      matrix *weight_transposed =
-          matrix_create(current_weight->cols, current_weight->rows);
-      matrix *next_loss_derivative =
-          matrix_create(loss_derivative->rows, current_weight->rows);
-      if (weight_transposed == NULL || next_loss_derivative == NULL ||
-          !matrix_transpose(current_weight, weight_transposed) ||
-          !matrix_mult(dZ, weight_transposed, next_loss_derivative)) {
-        matrix_free(weight_transposed);
-        matrix_free(next_loss_derivative);
-        matrix_free(dZ);
-        return;
-      }
-      matrix_free(weight_transposed);
-      if (owns_loss_derivative) {
-        matrix_free(loss_derivative);
-      }
-      matrix_free(dZ);
-      loss_derivative = next_loss_derivative;
-      owns_loss_derivative = true;
-    } else {
-      matrix_free(dZ);
-    }
-  }
-  if (owns_loss_derivative) {
-    matrix_free(loss_derivative);
   }
 }
 
@@ -540,25 +569,14 @@ static void model_optimize(void) {
     return;
   }
 
-  size_t num_layers = train_conf->model->conf->num_layers;
+  model_t *model = train_conf->model;
+  size_t layer_count = model->conf->num_layers - 1;
+  double lr = train_conf->learning_rate;
+
   if (train_conf->optimizer == SGD) {
-    for (size_t layer_idx = 0; layer_idx < (num_layers - 1); layer_idx++) {
-      matrix *weight = train_conf->model->weights[layer_idx];
-      matrix *bias = train_conf->model->biases[layer_idx];
-      matrix *dW = dWs[layer_idx];
-      matrix *db = dbs[layer_idx];
-
-      if (weight != NULL && dW != NULL) {
-        sgd_update_inplace(weight, dW, train_conf->learning_rate);
-      }
-      if (bias != NULL && db != NULL) {
-        sgd_update_inplace(bias, db, train_conf->learning_rate);
-      }
-
-      matrix_free(dW);
-      matrix_free(db);
-      dWs[layer_idx] = NULL;
-      dbs[layer_idx] = NULL;
+    for (size_t l = 0; l < layer_count; l++) {
+      sgd_update_inplace(model->weights[l], dWs[l], lr);
+      sgd_update_inplace(model->biases[l], dbs[l], lr);
     }
   } else if (train_conf->optimizer == ADAM) {
     /* TODO: Implementar el optimizador ADAM
@@ -583,7 +601,11 @@ model_t *model_fit(void) {
     return NULL;
   }
 
-  allocate_memory();
+  if (!allocate_memory()) {
+    free_buffers();
+    train_conf = NULL;
+    return NULL;
+  }
 
   uint32_t epochs = train_conf->epochs;
   uint32_t print_interval = (epochs >= 10) ? (epochs / 10) : 1;
@@ -591,32 +613,19 @@ model_t *model_fit(void) {
   for (uint32_t epoch = 0; epoch < epochs; epoch++) {
     matrix *predictions = model_forward(train_conf->X);
     if (predictions == NULL) {
-      fprintf(stderr, "Error: La predicción falló durante el entrenamiento.\n");
+      fprintf(stderr, "Error: La predicción falló en la época %u.\n", epoch);
       free_buffers();
       train_conf = NULL;
       return NULL;
     }
 
-    matrix *loss_derivative =
-        matrix_create(predictions->rows, predictions->cols);
-    if (loss_derivative == NULL) {
-      fprintf(
-          stderr,
-          "Error: No se pudo asignar memoria para la derivada de pérdida.\n");
-      free_buffers();
-      train_conf = NULL;
-      return NULL;
-    }
-
-    double loss = model_loss(train_conf->y, predictions, loss_derivative);
+    double loss = model_loss(train_conf->y, predictions, loss_derivative_buf);
     if (epoch % print_interval == 0 || epoch == epochs - 1) {
       printf("Epoch %u/%u - Loss: %.6f\n", epoch + 1, epochs, loss);
     }
 
-    model_backward(loss_derivative);
+    model_backward(loss_derivative_buf);
     model_optimize();
-
-    matrix_free(loss_derivative);
   }
 
   model_t *trained_model = train_conf->model;
