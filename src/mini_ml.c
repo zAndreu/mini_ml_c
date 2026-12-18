@@ -41,6 +41,7 @@ static inline void apply_relu(const matrix *src, matrix *dst) {
   const double *restrict s = src->data;
   double *restrict d = dst->data;
 
+#pragma omp parallel for schedule(static) if (total > 1024)
   for (size_t i = 0; i < total; i++) {
     double val = s[i];
     d[i] = (val > 0.0) ? val : 0.0;
@@ -52,6 +53,7 @@ static inline void apply_sigmoid(const matrix *src, matrix *dst) {
   const double *restrict s = src->data;
   double *restrict d = dst->data;
 
+#pragma omp parallel for schedule(static) if (total > 1024)
   for (size_t i = 0; i < total; i++) {
     d[i] = 1.0 / (1.0 + exp(-s[i]));
   }
@@ -64,6 +66,7 @@ static inline void compute_dZ_relu(const matrix *delta, const matrix *Z,
   const double *restrict p_Z = Z->data;
   double *restrict p_dZ = dZ->data;
 
+#pragma omp parallel for schedule(static) if (total > 1024)
   for (size_t i = 0; i < total; i++) {
     double deriv = (p_Z[i] > 0.0) ? 1.0 : 0.0;
     p_dZ[i] = p_delta[i] * deriv;
@@ -77,6 +80,7 @@ static inline void compute_dZ_sigmoid(const matrix *delta, const matrix *Z,
   const double *restrict p_Z = Z->data;
   double *restrict p_dZ = dZ->data;
 
+#pragma omp parallel for schedule(static) if (total > 1024)
   for (size_t i = 0; i < total; i++) {
     double sig = 1.0 / (1.0 + exp(-p_Z[i]));
     double deriv = sig * (1.0 - sig);
@@ -95,10 +99,24 @@ static inline void compute_db(const matrix *dZ, matrix *db) {
 
   memset(p_db, 0, (size_t)cols * sizeof(double));
 
-  for (uint32_t r = 0; r < rows; r++) {
-    const size_t offset = (size_t)r * cols;
-    for (uint32_t c = 0; c < cols; c++) {
-      p_db[c] += p_dZ[offset + c];
+#pragma omp parallel if ((size_t)rows * cols > 256)
+  {
+    double *local_db = (double *)calloc(cols, sizeof(double));
+    if (local_db != NULL) {
+#pragma omp for schedule(static)
+      for (uint32_t r = 0; r < rows; r++) {
+        const size_t offset = (size_t)r * cols;
+        for (uint32_t c = 0; c < cols; c++) {
+          local_db[c] += p_dZ[offset + c];
+        }
+      }
+#pragma omp critical
+      {
+        for (uint32_t c = 0; c < cols; c++) {
+          p_db[c] += local_db[c];
+        }
+      }
+      free(local_db);
     }
   }
 }
@@ -114,6 +132,8 @@ static double compute_mse_and_derivative(const matrix *y_true,
   double total_loss = 0.0;
   const double scale = 2.0 / (double)total;
 
+#pragma omp parallel for reduction(+ : total_loss)                             \
+    schedule(static) if (total > 1024)
   for (size_t i = 0; i < total; i++) {
     double diff = p_pred[i] - p_true[i];
     total_loss += diff * diff;
@@ -134,6 +154,8 @@ static double compute_bce_and_derivative(const matrix *y_true,
   const double scale = 1.0 / (double)total;
   double total_loss = 0.0;
 
+#pragma omp parallel for reduction(+ : total_loss)                             \
+    schedule(static) if (total > 1024)
   for (size_t i = 0; i < total; i++) {
     double yt = p_true[i];
     double yp = p_pred[i];
@@ -167,6 +189,7 @@ double mean_squared_error(matrix *y_true, matrix *y_pred) {
   const double *restrict p_pred = y_pred->data;
   double loss = 0.0;
 
+#pragma omp parallel for reduction(+ : loss) schedule(static) if (total > 1024)
   for (size_t i = 0; i < total; i++) {
     double diff = p_pred[i] - p_true[i];
     loss += diff * diff;
@@ -196,6 +219,7 @@ double binary_cross_entropy(matrix *y_true, matrix *y_pred) {
   const double epsilon = 1e-15;
   double loss = 0.0;
 
+#pragma omp parallel for reduction(+ : loss) schedule(static) if (total > 1024)
   for (size_t i = 0; i < total; i++) {
     double yt = p_true[i];
     double yp = p_pred[i];
@@ -552,6 +576,7 @@ static inline void sgd_update_inplace(matrix *param, const matrix *grad,
   double *restrict p = param->data;
   const double *restrict g = grad->data;
 
+#pragma omp parallel for schedule(static) if (total > 1024)
   for (size_t i = 0; i < total; i++) {
     p[i] -= lr * g[i];
   }

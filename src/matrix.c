@@ -77,6 +77,7 @@ void matrix_fill(matrix *m, double value) {
   double *restrict data_ptr = m->data;
   const size_t total_elements = (size_t)m->rows * m->cols;
 
+#pragma omp parallel for schedule(static) if (total_elements > 32768)
   for (size_t i = 0; i < total_elements; i++) {
     data_ptr[i] = value;
   }
@@ -90,10 +91,14 @@ void matrix_fill_random(matrix *m, double min, double max) {
   const size_t total_elements = (size_t)m->rows * m->cols;
   const double range = max - min;
 
-  unsigned int seed = (unsigned int)(time(NULL) ^ (uintptr_t)&seed);
+#pragma omp parallel if (total_elements > 32768)
+  {
+    unsigned int seed = (unsigned int)(time(NULL) ^ (uintptr_t)&seed);
 
-  for (size_t i = 0; i < total_elements; i++) {
-    data_ptr[i] = min + ((double)rand_r(&seed) / (double)RAND_MAX) * range;
+#pragma omp for schedule(static)
+    for (size_t i = 0; i < total_elements; i++) {
+      data_ptr[i] = min + ((double)rand_r(&seed) / (double)RAND_MAX) * range;
+    }
   }
 }
 
@@ -127,6 +132,8 @@ bool matrix_add(const matrix *a, const matrix *b, matrix *result) {
   const double *restrict pa = a->data;
   const double *restrict pb = b->data;
   double *restrict pr = result->data;
+
+#pragma omp parallel for schedule(static) if (total_elements > 32768)
   for (size_t i = 0; i < total_elements; i++) {
     pr[i] = pa[i] + pb[i];
   }
@@ -150,6 +157,7 @@ bool matrix_sub(const matrix *a, const matrix *b, matrix *result) {
   const double *restrict pb = b->data;
   double *restrict pr = result->data;
 
+#pragma omp parallel for schedule(static) if (total_elements > 32768)
   for (size_t i = 0; i < total_elements; i++) {
     pr[i] = pa[i] - pb[i];
   }
@@ -172,6 +180,8 @@ bool matrix_hadamard(const matrix *a, const matrix *b, matrix *result) {
   const double *restrict pa = a->data;
   const double *restrict pb = b->data;
   double *restrict pr = result->data;
+
+#pragma omp parallel for schedule(static) if (total_elements > 32768)
   for (size_t i = 0; i < total_elements; i++) {
     pr[i] = pa[i] * pb[i];
   }
@@ -193,6 +203,7 @@ bool matrix_mult_scalar(const matrix *m, double scalar, matrix *result) {
   const double *restrict src = m->data;
   double *restrict dst = result->data;
 
+#pragma omp parallel for schedule(static) if (total_elements > 32768)
   for (size_t i = 0; i < total_elements; i++) {
     dst[i] = src[i] * scalar;
   }
@@ -366,7 +377,7 @@ static bool transpose_block(const matrix *m, matrix *result) {
   const uint32_t rows = m->rows;
   const uint32_t cols = m->cols;
 
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if ((size_t)rows * cols > 32768)
   for (uint32_t ii = 0; ii < rows; ii += TRANSPOSE_TILE) {
     const uint32_t row_max =
         (ii + TRANSPOSE_TILE < rows) ? ii + TRANSPOSE_TILE : rows;
@@ -376,10 +387,10 @@ static bool transpose_block(const matrix *m, matrix *result) {
           (jj + TRANSPOSE_TILE < cols) ? jj + TRANSPOSE_TILE : cols;
 
       for (uint32_t i = ii; i < row_max; i++) {
-        const double *src_row = &src[i * cols];
+        const double *src_row = &src[(size_t)i * cols];
 
         for (uint32_t j = jj; j < col_max; j++) {
-          dst[j * rows + i] = src_row[j];
+          dst[(size_t)j * rows + i] = src_row[j];
         }
       }
     }
@@ -415,7 +426,10 @@ matrix *matrix_sum_rows(const matrix *m) {
   const double *restrict data_ptr = m->data;
   const uint32_t rows = m->rows;
   const uint32_t cols = m->cols;
+  const size_t total_elements = (size_t)rows * cols;
 
+#pragma omp parallel for reduction(+ : result_ptr[ : cols])                    \
+    schedule(static) if (total_elements > 32768)
   for (uint32_t r = 0; r < rows; r++) {
     const size_t offset = (size_t)r * cols;
     for (uint32_t c = 0; c < cols; c++) {
@@ -438,7 +452,9 @@ bool matrix_add_row_vector(matrix *m, const matrix *row_vector) {
   const double *restrict row_vector_ptr = row_vector->data;
   const uint32_t rows = m->rows;
   const uint32_t cols = m->cols;
+  const size_t total_elements = (size_t)rows * cols;
 
+#pragma omp parallel for schedule(static) if (total_elements > 32768)
   for (uint32_t r = 0; r < rows; r++) {
     const size_t offset = (size_t)r * cols;
     for (uint32_t c = 0; c < cols; c++) {
@@ -455,6 +471,7 @@ void matrix_apply_function(matrix *m, double (*func)(double)) {
   double *restrict data_ptr = m->data;
   const size_t total_elements = (size_t)m->rows * m->cols;
 
+#pragma omp parallel for schedule(static) if (total_elements > 32768)
   for (size_t i = 0; i < total_elements; i++) {
     data_ptr[i] = func(data_ptr[i]);
   }
@@ -462,13 +479,15 @@ void matrix_apply_function(matrix *m, double (*func)(double)) {
 
 double matrix_sum(const matrix *m) {
   if (m == NULL) {
-    return 0.0f;
+    return 0.0;
   }
 
-  double sum = 0.0f;
+  double sum = 0.0;
   const size_t total_elements = (size_t)m->rows * m->cols;
   const double *restrict data_ptr = m->data;
 
+#pragma omp parallel for reduction(+ : sum)                                    \
+    schedule(static) if (total_elements > 32768)
   for (size_t i = 0; i < total_elements; i++) {
     sum += data_ptr[i];
   }
@@ -477,11 +496,11 @@ double matrix_sum(const matrix *m) {
 
 double matrix_mean(const matrix *m) {
   if (m == NULL) {
-    return 0.0f;
+    return 0.0;
   }
   size_t sz = matrix_size(m);
   if (sz == 0) {
-    return 0.0f;
+    return 0.0;
   }
   return matrix_sum(m) / (double)sz;
 }
