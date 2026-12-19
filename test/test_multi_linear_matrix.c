@@ -94,18 +94,39 @@ int main(void)
         matrix_hadamard(error, error, squared_errors);
         total_loss = matrix_mean(squared_errors);
 
-        matrix_mult(x_transposed, error, gradient_weight);
-        matrix_mult_scalar(gradient_weight, gradient_factor, gradient_weight);
+        if (!matrix_mult(x_transposed, error, gradient_weight))
+        {
+            fprintf(stderr, "No se pudo calcular el gradiente de los pesos.\n");
+            return EXIT_FAILURE;
+        }
 
         matrix *sum_errors = matrix_sum_rows(error);
-        matrix_mult_scalar(sum_errors, gradient_factor, gradient_bias);
+        if (sum_errors == NULL ||
+            !matrix_mult_scalar(sum_errors, gradient_factor, gradient_bias))
+        {
+            fprintf(stderr, "No se pudo calcular el gradiente del sesgo.\n");
+            matrix_free(sum_errors);
+            return EXIT_FAILURE;
+        }
         matrix_free(sum_errors);
 
-        matrix_mult_scalar(gradient_weight, learning_rate, scaled_gradient_weight);
-        matrix_sub(weight, scaled_gradient_weight, weight);
+        if (!matrix_mult_scalar(gradient_weight, gradient_factor * learning_rate,
+                                scaled_gradient_weight) ||
+            !matrix_sub(weight, scaled_gradient_weight, gradient_weight) ||
+            !matrix_copy(gradient_weight, weight))
+        {
+            fprintf(stderr, "No se pudieron actualizar los pesos.\n");
+            return EXIT_FAILURE;
+        }
 
-        matrix_mult_scalar(gradient_bias, learning_rate, scaled_gradient_bias);
-        matrix_sub(bias, scaled_gradient_bias, bias);
+        if (!matrix_mult_scalar(gradient_bias, learning_rate,
+                                scaled_gradient_bias) ||
+            !matrix_sub(bias, scaled_gradient_bias, gradient_bias) ||
+            !matrix_copy(gradient_bias, bias))
+        {
+            fprintf(stderr, "No se pudo actualizar el sesgo.\n");
+            return EXIT_FAILURE;
+        }
 
         if (epoch % 500 == 0 || epoch == epochs - 1)
         {

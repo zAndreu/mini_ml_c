@@ -56,15 +56,15 @@ int main(void)
 
         // Actualizar
         matrix *temp_weight = matrix_create(weight->rows, weight->cols);
-        matrix_copy(weight, temp_weight);
-        matrix_mult_scalar(gradient_weight, learaning_rate, gradient_weight);
-        matrix_sub(temp_weight, gradient_weight, weight);
+        matrix_mult_scalar(gradient_weight, learaning_rate, temp_weight);
+        matrix_sub(weight, temp_weight, gradient_weight);
+        matrix_copy(gradient_weight, weight);
         matrix_free(temp_weight);
 
         matrix *temp_bias = matrix_create(bias->rows, bias->cols);
-        matrix_copy(bias, temp_bias);
-        matrix_mult_scalar(gradient_bias, learaning_rate, gradient_bias);
-        matrix_sub(temp_bias, gradient_bias, bias);
+        matrix_mult_scalar(gradient_bias, learaning_rate, temp_bias);
+        matrix_sub(bias, temp_bias, gradient_bias);
+        matrix_copy(gradient_bias, bias);
         matrix_free(temp_bias);
 
         if (epoch % 1000 == 0)

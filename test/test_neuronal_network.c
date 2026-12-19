@@ -121,12 +121,16 @@ int main(void)
         matrix *db1_scaled = matrix_create(db1->rows, db1->cols);
         matrix_mult_scalar(db1, learning_rate, db1_scaled);
         matrix *db2_scaled = matrix_create(db2->rows, db2->cols);
-        matrix_mult_scalar(db2, learning_rate, db2_scaled); 
+        matrix_mult_scalar(db2, learning_rate, db2_scaled);
 
-        matrix_sub(W1, dw1_scaled, W1);
-        matrix_sub(W2, dw2_scaled, W2);
-        matrix_sub(b1, db1_scaled, b1);
-        matrix_sub(b2, db2_scaled, b2);
+        matrix_sub(W1, dw1_scaled, dW1);
+        matrix_copy(dW1, W1);
+        matrix_sub(W2, dw2_scaled, dW2);
+        matrix_copy(dW2, W2);
+        matrix_sub(b1, db1_scaled, db1);
+        matrix_copy(db1, b1);
+        matrix_sub(b2, db2_scaled, db2);
+        matrix_copy(db2, b2);
 
         matrix_free(output_loss_derivative);
         matrix_free(dw1_scaled);
