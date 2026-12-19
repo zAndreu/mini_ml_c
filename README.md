@@ -1,44 +1,55 @@
 # mini_ml_c
 
-`mini_ml_c` es un proyecto educativo escrito en C para implementar desde cero los
-fundamentos del aprendizaje automático. El repositorio combina operaciones de
-álgebra lineal con matrices y una API inicial para definir, entrenar y ejecutar
-redes neuronales.
+Librería de álgebra lineal y redes neuronales escrita desde cero en C11, sin
+dependencias externas de machine learning. El proyecto implementa y documenta en
+bajo nivel la gestión de memoria alineada, la multiplicación matricial por
+bloques con OpenMP, la retropropagación y los optimizadores de primer orden.
 
-El objetivo principal es entender la implementación interna de modelos,
-funciones de activación, funciones de pérdida, retropropagación y optimización,
-sin depender de librerías externas de machine learning.
+## Características (v1.0.0)
 
-## Características
+### Álgebra lineal (`include/matrix.h`, `src/matrix.c`)
 
-- Matrices de `double` creadas dinámicamente y alineadas en memoria.
-- Operaciones básicas: suma, resta, producto escalar, producto matricial,
-  transpuesta, producto de Hadamard y operaciones por filas.
-- Inicialización de matrices con valores constantes o aleatorios.
-- Multiplicación matricial optimizada por bloques y paralelizada con OpenMP.
-- Red neuronal configurable por número de capas y neuronas por capa.
-- Activaciones ReLU y sigmoid.
-- Pérdidas MSE y binary cross-entropy.
-- Retropropagación mediante gradientes de pesos y sesgos.
-- Cálculo directo de pérdidas y sus derivadas durante el entrenamiento para
-  reducir asignaciones temporales.
-- Rutas internas optimizadas para activaciones, gradientes y actualización de
-  parámetros mediante recorridos lineales sobre los buffers alineados.
-- Optimizador SGD implementado.
-- Ejemplos de regresión lineal, regresión lineal múltiple, clasificación
-  logística y XOR.
+- Matrices dinámicas de `double` con buffers alineados a 64 bytes
+  (`aligned_alloc`) y punteros `restrict`.
+- Multiplicación matricial bloqueada (`MR=6`, `NR=32`, `KC=192`, `MC=192`,
+  `NC=256`) y transpuesta por tiles (`32x32`), paralelizadas con OpenMP.
+- Operaciones elemento a elemento (`matrix_add`, `matrix_sub`,
+  `matrix_hadamard`, `matrix_mult_scalar`), producto matricial y transpuesta.
+- Utilidades y reducciones: `matrix_sum`, `matrix_mean`, `matrix_sum_rows`,
+  `matrix_add_row_vector`, `matrix_apply_function`, `matrix_copy`,
+  `matrix_print` y `matrix_size`.
+- Inicialización constante o aleatoria (`splitmix64` con contador atómico
+  `_Atomic`).
+
+### Redes neuronales (`include/mini_ml.h`, `src/mini_ml.c`)
+
+- Red MLP configurable en número de capas, neuronas por capa y activación por
+  capa oculta/salida.
+- Activaciones `RELU` y `SIGMOID` con rutas internas vectorizables sobre buffers
+  contiguos.
+- Funciones de pérdida `MEAN_SQUARED_ERROR` y `BINARY_CROSS_ENTROPY` con cálculo
+  conjunto de pérdida y derivada para reducir reservas temporales durante el
+  entrenamiento.
+- Buffers preasignados para forward, backward y estados del optimizador a lo
+  largo de las épocas.
+- Optimizadores `SGD` y `ADAM` (`beta1 = 0.9`, `beta2 = 0.999`, `epsilon = 1e-8`,
+  con corrección de sesgo).
+- Inicialización de pesos **He (Kaiming) uniforme**
+  ($\pm\sqrt{6 / \text{fan\_in}}$) y sesgos inicializados a `0.0`.
+- Ejemplos independientes de regresión lineal, regresión lineal múltiple,
+  clasificación logística y red neuronal (XOR).
 
 ## Estructura del proyecto
 
 ```text
 .
 ├── include/
-│   ├── matrix.h       # API pública de matrices
-│   └── mini_ml.h      # API pública del modelo neuronal
+│   ├── matrix.h                 # API pública de matrices
+│   └── mini_ml.h                # API pública del modelo neuronal
 ├── src/
-│   ├── main.c         # Programa principal: donde se prueban los tests
-│   ├── matrix.c       # Implementación de matrices y operaciones
-│   └── mini_ml.c      # Activaciones, pérdidas, entrenamiento y predicción
+│   ├── main.c                   # Punto de entrada / prueba de multiplicación
+│   ├── matrix.c                 # Operaciones matriciales y kernels bloqueados
+│   └── mini_ml.c                # Activaciones, pérdidas, backprop y optimizadores
 ├── test/
 │   ├── test_scalar.c
 │   ├── test_linear_matrix.c
@@ -47,41 +58,98 @@ sin depender de librerías externas de machine learning.
 │   ├── test_neuronal_network.c
 │   └── test_nn_funciones.c
 ├── Makefile
+├── .gitignore
 ├── LICENSE
-└── cosas-por-hacer.txt
+└── README.md
 ```
 
-## API de matrices
+## Compilación y ejecución
 
-Las matrices se representan con `matrix`, que almacena el número de filas, el
-número de columnas y un buffer alineado de valores `double`.
+### Requisitos
+
+- GCC compatible con C11 (`-std=c11`).
+- OpenMP para compilación release (`-fopenmp`).
+- Entorno compatible con `aligned_alloc` y reducciones de arrays de OpenMP 4.5+
+  (Linux / glibc).
+
+### Programa principal
+
+```sh
+make
+make run
+```
+
+Compila y ejecuta `bin/main` (en `v1.0.0`, `src/main.c` crea dos matrices de
+`8192 x 8192`, las llena con valores aleatorios y mide su multiplicación).
+
+Para compilar y ejecutar en modo depuración con AddressSanitizer y
+UndefinedBehaviorSanitizer (sin OpenMP):
+
+```sh
+make debug
+```
+
+### Tests y ejemplos
+
+Cada archivo de `test/` se compila y ejecuta de forma independiente a través
+del `Makefile`:
+
+```sh
+make test TEST=test_nn_funciones
+make test TEST=test_nn_funciones SAN=1
+```
+
+Sustituye `test_nn_funciones` por cualquiera de los archivos de `test/` (sin la
+extensión `.c`).
+
+### Limpieza
+
+```sh
+make clean
+```
+
+## Referencia rápida de API
+
+### Matrices (`include/matrix.h`)
+
+| Categoría | Funciones |
+| --- | --- |
+| Ciclo de vida | `matrix_create`, `matrix_free` |
+| Acceso e inicialización | `matrix_get`, `matrix_set`, `matrix_fill`, `matrix_fill_random`, `matrix_copy` |
+| Álgebra lineal | `matrix_add`, `matrix_sub`, `matrix_mult_scalar`, `matrix_mult`, `matrix_transpose`, `matrix_hadamard` |
+| Reducciones y utilidades | `matrix_sum_rows`, `matrix_add_row_vector`, `matrix_apply_function`, `matrix_sum`, `matrix_mean`, `matrix_print`, `matrix_size` |
 
 ```c
+#include "matrix.h"
+
 matrix *m = matrix_create(2, 3);
 matrix_fill(m, 1.0);
 matrix_set(m, 0, 1, 7.5);
+
 double value = matrix_get(m, 0, 1);
 matrix_print(m);
+
 matrix_free(m);
 ```
 
-Las operaciones principales están declaradas en `include/matrix.h`:
+### Redes neuronales (`include/mini_ml.h`)
 
-- `matrix_add`, `matrix_sub`
-- `matrix_mult_scalar`, `matrix_mult`
-- `matrix_transpose`
-- `matrix_hadamard`
-- `matrix_sum`, `matrix_mean`, `matrix_sum_rows`
-- `matrix_add_row_vector`
-- `matrix_apply_function`
+- **Tipos:** `activations_t` (`RELU`, `SIGMOID`), `loss_t`
+  (`MEAN_SQUARED_ERROR`, `BINARY_CROSS_ENTROPY`), `optimizer_t` (`SGD`, `ADAM`),
+  `model_conf_t`, `model_t`, `training_conf_t`.
+- **Activaciones:** `relu`, `relu_derivative`, `sigmoid`, `sigmoid_derivative`.
+- **Pérdidas:** `mean_squared_error`, `mean_squared_error_derivative`,
+  `binary_cross_entropy`, `binary_cross_entropy_derivative`.
+- **Entrenamiento e inferencia:** `training_config`, `model_fit`,
+  `model_predict`, `model_free`.
 
-## API de machine learning
-
-El modelo se configura indicando el tamaño de cada capa y la activación de cada
-transición. Por ejemplo, una red para XOR con dos entradas, cuatro neuronas
-ocultas y una salida puede representarse así:
+Ejemplo mínimo de entrenamiento sobre XOR:
 
 ```c
+#include "matrix.h"
+#include "mini_ml.h"
+
+/* X: (4 x 2), y: (4 x 1) ya creadas y rellenadas */
 uint32_t layers[] = {2, 4, 1};
 activations_t activations[] = {RELU, SIGMOID};
 
@@ -102,82 +170,23 @@ training_conf_t training = {
     .X = X,
     .y = y,
     .loss_function = BINARY_CROSS_ENTROPY,
-    .optimizer = SGD,
-    .learning_rate = 0.1,
+    .optimizer = ADAM, /* SGD o ADAM */
+    .learning_rate = 0.01,
     .epochs = 6000,
 };
 
 training_config(&training);
 model_t *trained = model_fit();
 matrix *predictions = model_predict(trained, X);
-```
 
-Es importante liberar los resultados y recursos:
-
-```c
+/* model_free libera los pesos y sesgos, no el struct model_t */
 matrix_free(predictions);
 model_free(trained);
 matrix_free(X);
 matrix_free(y);
 ```
 
-Los pesos se inicializan con una distribución uniforme basada en Xavier/Glorot,
-según el tamaño de la entrada de cada capa. Las matrices de sesgo comienzan con
-ceros.
-
-## Compilación y ejecución
-
-Requisitos:
-
-- GCC compatible con C11.
-- OpenMP para la multiplicación paralela.
-- Linux, macOS u otro entorno con soporte para `aligned_alloc`.
-
-Para compilar y ejecutar el programa principal:
-
-```sh
-make
-make run
-```
-
-El binario generado es `bin/test`. Actualmente `src/main.c` crea dos matrices de
-`8192 x 8192`, las llena con valores aleatorios y mide su multiplicación.
-
-Para limpiar los archivos generados:
-
-```sh
-make clean
-```
-
-Cada archivo de `test/` contiene un programa independiente. Por ejemplo:
-
-```sh
-gcc -Wall -Wextra -Wpedantic -std=c11 -Iinclude \
-    src/matrix.c src/mini_ml.c test/test_nn_funciones.c \
-    -fopenmp -lm -o bin/test_nn_funciones
-
-./bin/test_nn_funciones
-```
-
-Los otros ejemplos se pueden compilar sustituyendo
-`test/test_nn_funciones.c` por el archivo deseado.
-
-## Estado actual
-
-El proyecto está en desarrollo activo y es principalmente una base experimental
-y educativa. Entre las mejoras previstas están:
-
-- Implementar el optimizador Adam.
-- Generalizar las funciones para más tipos de modelos.
-- Separar optimizadores, pérdidas, activaciones, inicialización y regularización
-  en módulos independientes.
-- Añadir soporte de regresión lineal y logística de forma más uniforme.
-- Incorporar un sistema de pruebas reproducible que compile todos los ejemplos.
-
-El optimizador Adam aparece en la API como `ADAM`, pero todavía no está
-implementado en `src/mini_ml.c`.
-
 ## Licencia
 
-Este proyecto se distribuye bajo la licencia MIT. Consulta el archivo `LICENSE`
-para más información.
+Distribuido bajo licencia MIT. Consulta el archivo [LICENSE](LICENSE) para más
+información.
