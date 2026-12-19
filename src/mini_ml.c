@@ -21,6 +21,13 @@ static matrix **deltas = NULL; // Búfer doble para propagación hacia atrás
 static matrix *loss_derivative_buf =
     NULL; // Búfer reservado para derivada de pérdida
 
+// Búferes estáticos para el optimizador ADAM
+static matrix **m_Ws = NULL; // Primer momento para pesos
+static matrix **v_Ws = NULL; // Segundo momento para pesos
+static matrix **m_bs = NULL; // Primer momento para sesgos
+static matrix **v_bs = NULL; // Segundo momento para sesgos
+static uint32_t adam_t = 0;  // Contador de pasos (t)
+
 static size_t buffer_layers = 0;
 static uint32_t buffer_batch_size = 0;
 
@@ -271,6 +278,19 @@ static void free_buffers(void) {
       if (transposed_weights != NULL && transposed_weights[l] != NULL) {
         matrix_free(transposed_weights[l]);
       }
+
+      if (m_Ws != NULL && m_Ws[l] != NULL) {
+        matrix_free(m_Ws[l]);
+      }
+      if (v_Ws != NULL && v_Ws[l] != NULL) {
+        matrix_free(v_Ws[l]);
+      }
+      if (m_bs != NULL && m_bs[l] != NULL) {
+        matrix_free(m_bs[l]);
+      }
+      if (v_bs != NULL && v_bs[l] != NULL) {
+        matrix_free(v_bs[l]);
+      }
     }
   }
 
@@ -319,8 +339,26 @@ static void free_buffers(void) {
     transposed_weights = NULL;
   }
 
+  if (m_Ws != NULL) {
+    free(m_Ws);
+    m_Ws = NULL;
+  }
+  if (v_Ws != NULL) {
+    free(v_Ws);
+    v_Ws = NULL;
+  }
+  if (m_bs != NULL) {
+    free(m_bs);
+    m_bs = NULL;
+  }
+  if (v_bs != NULL) {
+    free(v_bs);
+    v_bs = NULL;
+  }
+
   buffer_layers = 0;
   buffer_batch_size = 0;
+  adam_t = 0;
 }
 
 static bool allocate_buffers(size_t layer_count, uint32_t batch_size) {
@@ -346,8 +384,13 @@ static bool allocate_buffers(size_t layer_count, uint32_t batch_size) {
   transposed_inputs = calloc(layer_count, sizeof(*transposed_inputs));
   transposed_weights = calloc(layer_count, sizeof(*transposed_weights));
 
+  m_Ws = calloc(layer_count, sizeof(*m_Ws));
+  v_Ws = calloc(layer_count, sizeof(*v_Ws));
+  m_bs = calloc(layer_count, sizeof(*m_bs));
+  v_bs = calloc(layer_count, sizeof(*v_bs));
+
   if (!out || !pre_activation || !dWs || !dbs || !dZs || !transposed_inputs ||
-      !transposed_weights) {
+      !transposed_weights || !m_Ws || !v_Ws || !m_bs || !v_bs) {
     free_buffers();
     return false;
   }
@@ -387,8 +430,14 @@ static bool allocate_buffers(size_t layer_count, uint32_t batch_size) {
     transposed_inputs[l] = matrix_create(in_dim, batch_size);
     transposed_weights[l] = matrix_create(out_dim, in_dim);
 
+    m_Ws[l] = matrix_create(in_dim, out_dim);
+    v_Ws[l] = matrix_create(in_dim, out_dim);
+    m_bs[l] = matrix_create(1, out_dim);
+    v_bs[l] = matrix_create(1, out_dim);
+
     if (!out[l] || !pre_activation[l] || !dWs[l] || !dbs[l] || !dZs[l] ||
-        !transposed_inputs[l] || !transposed_weights[l]) {
+        !transposed_inputs[l] || !transposed_weights[l] || !m_Ws[l] ||
+        !v_Ws[l] || !m_bs[l] || !v_bs[l]) {
       free_buffers();
       return false;
     }
@@ -396,6 +445,7 @@ static bool allocate_buffers(size_t layer_count, uint32_t batch_size) {
 
   buffer_layers = layer_count;
   buffer_batch_size = batch_size;
+  adam_t = 0;
   return true;
 }
 
@@ -582,6 +632,33 @@ static inline void sgd_update_inplace(matrix *param, const matrix *grad,
   }
 }
 
+static inline void adam_update_inplace(matrix *param, const matrix *grad,
+                                       matrix *m, matrix *v, double lr,
+                                       double beta1, double beta2,
+                                       double epsilon, uint32_t t) {
+  const size_t total = (size_t)param->rows * param->cols;
+  double *restrict p = param->data;
+  const double *restrict g = grad->data;
+  double *restrict pm = m->data;
+  double *restrict pv = v->data;
+
+  const double bias_correction1 = 1.0 - pow(beta1, (double)t);
+  const double bias_correction2 = 1.0 - pow(beta2, (double)t);
+
+#pragma omp parallel for schedule(static) if (total > 1024)
+  for (size_t i = 0; i < total; i++) {
+    double gi = g[i];
+
+    pm[i] = beta1 * pm[i] + (1.0 - beta1) * gi;
+    pv[i] = beta2 * pv[i] + (1.0 - beta2) * (gi * gi);
+
+    double m_hat = pm[i] / bias_correction1;
+    double v_hat = pv[i] / bias_correction2;
+
+    p[i] -= lr * (m_hat / (sqrt(v_hat) + epsilon));
+  }
+}
+
 static void model_optimize(void) {
   if (train_conf == NULL || train_conf->model == NULL) {
     fprintf(stderr,
@@ -604,12 +681,18 @@ static void model_optimize(void) {
       sgd_update_inplace(model->biases[l], dbs[l], lr);
     }
   } else if (train_conf->optimizer == ADAM) {
-    /* TODO: Implementar el optimizador ADAM
-     * Se necesitan las dos betas y el epsilon: b1 = 0.9, b2 = 0.999, epsilon =
-     * 1e-8 Dos buffers m y v Y un contador de iteraciones t
-     */
-    fprintf(stderr, "Error: ADAM optimizer is not implemented yet.\n");
-    abort();
+    adam_t++;
+
+    const double beta1 = 0.9;
+    const double beta2 = 0.999;
+    const double epsilon = 1e-8;
+
+    for (size_t l = 0; l < layer_count; l++) {
+      adam_update_inplace(model->weights[l], dWs[l], m_Ws[l], v_Ws[l], lr,
+                          beta1, beta2, epsilon, adam_t);
+      adam_update_inplace(model->biases[l], dbs[l], m_bs[l], v_bs[l], lr, beta1,
+                          beta2, epsilon, adam_t);
+    }
   } else {
     fprintf(stderr, "Error: Optimizador no válido.\n");
   }
