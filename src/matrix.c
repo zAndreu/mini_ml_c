@@ -4,6 +4,8 @@
 #include <string.h>
 #include <time.h>
 
+#include <stdatomic.h>
+
 #include "matrix.h"
 
 #define MR 6
@@ -83,6 +85,13 @@ void matrix_fill(matrix *m, double value) {
   }
 }
 
+static inline uint64_t splitmix64(uint64_t *state) {
+  uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  return z ^ (z >> 31);
+}
+
 void matrix_fill_random(matrix *m, double min, double max) {
   if (m == NULL) {
     return;
@@ -91,13 +100,21 @@ void matrix_fill_random(matrix *m, double min, double max) {
   const size_t total_elements = (size_t)m->rows * m->cols;
   const double range = max - min;
 
+  static _Atomic uint64_t seed_counter = 0;
+  const uint64_t base_time = (uint64_t)time(NULL);
+
 #pragma omp parallel if (total_elements > 32768)
   {
-    unsigned int seed = (unsigned int)(time(NULL) ^ (uintptr_t)&seed);
+    uint64_t id =
+        atomic_fetch_add_explicit(&seed_counter, 1ULL, memory_order_relaxed);
+    uint64_t seed =
+        base_time ^ (id * 0x9e3779b97f4a7c15ULL) ^ (uint64_t)(uintptr_t)&seed;
+    seed = splitmix64(&seed);
 
 #pragma omp for schedule(static)
     for (size_t i = 0; i < total_elements; i++) {
-      data_ptr[i] = min + ((double)rand_r(&seed) / (double)RAND_MAX) * range;
+      double u = (double)(splitmix64(&seed) >> 11) * 0x1.0p-53;
+      data_ptr[i] = min + u * range;
     }
   }
 }
