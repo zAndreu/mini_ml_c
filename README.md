@@ -57,7 +57,7 @@ bloques con OpenMP, la retropropagación y los optimizadores de primer orden.
 │   ├── test_logistic_matrix.c
 │   ├── test_neuronal_network.c
 │   └── test_nn_funciones.c
-├── Makefile
+├── CMakeLists.txt
 ├── .gitignore
 ├── LICENSE
 └── README.md
@@ -67,45 +67,79 @@ bloques con OpenMP, la retropropagación y los optimizadores de primer orden.
 
 ### Requisitos
 
-- GCC compatible con C11 (`-std=c11`).
-- OpenMP para compilación release (`-fopenmp`).
+- CMake >= 3.16.
+- Compilador compatible con C11 (`GCC` o `Clang`).
+- OpenMP para compilación paralela (`ML_OPENMP=ON`).
 - Entorno compatible con `aligned_alloc` y reducciones de arrays de OpenMP 4.5+
   (Linux / glibc).
 
 ### Programa principal
 
 ```sh
-make
-make run
+cmake -B build
+cmake --build build -j
+./build/main
 ```
 
-Compila y ejecuta `bin/main` (en `v1.0.0`, `src/main.c` crea dos matrices de
+Compila y ejecuta `build/main` (en `v1.0.0`, `src/main.c` crea dos matrices de
 `8192 x 8192`, las llena con valores aleatorios y mide su multiplicación).
 
-Para compilar y ejecutar en modo depuración con AddressSanitizer y
-UndefinedBehaviorSanitizer (sin OpenMP):
+### Opciones de CMake
+
+| Opción | Valor por defecto | Descripción |
+| --- | --- | --- |
+| `ML_OPENMP` | `ON` | Habilita paralelismo con OpenMP. |
+| `ML_SANITIZE` | `OFF` | Compila con `-g -O0 -fno-omit-frame-pointer` y AddressSanitizer + UndefinedBehaviorSanitizer (desactiva OpenMP automáticamente). |
+| `ML_NATIVE` | `ON` | Añade `-march=native` en compilación release. |
+| `ML_USE_FLOAT` | `OFF` | Define `ML_USE_FLOAT` (preparado para futuro soporte de `float`; |
+
+### Modo depuración (Sanitizers)
+
+Usar un directorio de compilación separado evita mezclar objetos con flags
+distintas:
 
 ```sh
-make debug
+cmake -B build-san -DML_SANITIZE=ON
+cmake --build build-san -j
+./build-san/main
 ```
 
 ### Tests y ejemplos
 
-Cada archivo de `test/` se compila y ejecuta de forma independiente a través
-del `Makefile`:
+Cada archivo de `test/` se registra como un ejecutable independiente en CTest:
 
 ```sh
-make test TEST=test_nn_funciones
-make test TEST=test_nn_funciones SAN=1
+# Compilar y ejecutar un único test
+cmake --build build --target test_nn_funciones -j
+ctest --test-dir build -R '^test_nn_funciones\$' --output-on-failure
+
+# Ejecutar un test con sanitizers
+cmake --build build-san --target test_nn_funciones -j
+./build-san/test_nn_funciones
+
+# Ejecutar toda la batería de tests
+ctest --test-dir build --output-on-failure
 ```
 
-Sustituye `test_nn_funciones` por cualquiera de los archivos de `test/` (sin la
-extensión `.c`).
+Sustituye `test_nn_funciones` por cualquiera de los targets disponibles:
+`test_scalar`, `test_linear_matrix`, `test_multi_linear_matrix`,
+`test_logistic_matrix`, `test_neuronal_network` o `test_nn_funciones`.
+
+### Integración con LSP (`compile_commands.json`)
+
+CMake exporta `build/compile_commands.json` de forma nativa. Si tu editor lo
+busca en la raíz del repositorio, puedes enlazarlo una sola vez:
+
+```sh
+ln -s build/compile_commands.json compile_commands.json
+```
 
 ### Limpieza
 
+Elimina los directorios de compilación generados:
+
 ```sh
-make clean
+rm -rf build build-san
 ```
 
 ## Referencia rápida de API

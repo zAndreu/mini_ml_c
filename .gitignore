@@ -1,7 +1,6 @@
 *.exe
 *.out
 *.app
-*.txt
 
 *.o
 *.lo
@@ -14,9 +13,10 @@
 *.lib
 *.vscode
 
-build/
-Build/
-bin/
+build*/
+Build*/
+bin*/
+Test*/
 
 *.json
 *.cache
