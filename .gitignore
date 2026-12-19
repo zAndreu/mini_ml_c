@@ -16,4 +16,7 @@
 
 build/
 Build/
-bin/   
+bin/
+
+*.json
+*.cache
