@@ -14,6 +14,7 @@ option(ML_NATIVE    "Optimizar para la CPU local (-march=native)" ON)
 add_library(mini_ml STATIC
     src/matrix.c
     src/mini_ml.c
+    src/rng.c
 )
 target_include_directories(mini_ml PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
