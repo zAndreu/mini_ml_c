@@ -2,11 +2,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-
-#include <stdatomic.h>
 
 #include "matrix.h"
+#include "memory.h"
+#include "rng.h"
 
 #define MR 6
 #define NR 32
@@ -24,14 +23,7 @@ matrix *matrix_create(uint32_t rows, uint32_t cols) {
   if ((size_t)rows > SIZE_MAX / (size_t)cols) {
     return NULL;
   }
-  size_t count = (size_t)rows * (size_t)cols;
-  if (count > SIZE_MAX / sizeof(double)) {
-    return NULL;
-  }
-  size_t size = count * sizeof(double);
-  if (size > SIZE_MAX - 63) {
-    return NULL;
-  }
+  const size_t count = (size_t)rows * (size_t)cols;
 
   matrix *m = (matrix *)malloc(sizeof(matrix));
   if (m == NULL) {
@@ -39,14 +31,12 @@ matrix *matrix_create(uint32_t rows, uint32_t cols) {
   }
   m->rows = rows;
   m->cols = cols;
-  size_t aligned_size = (size + 63) & ~(size_t)63;
-
-  m->data = (double *)aligned_alloc(64, aligned_size);
+  m->data = (double *)aligned_calloc_portable(count, sizeof(double),
+                                              ML_DEFAULT_ALIGNMENT);
   if (m->data == NULL) {
     free(m);
     return NULL;
   }
-  memset(m->data, 0, aligned_size);
   return m;
 }
 
@@ -54,7 +44,7 @@ void matrix_free(matrix *m) {
   if (m == NULL) {
     return;
   }
-  free(m->data);
+  aligned_free_portable(m->data);
   free(m);
 }
 
@@ -85,38 +75,24 @@ void matrix_fill(matrix *m, double value) {
   }
 }
 
-static inline uint64_t splitmix64(uint64_t *state) {
-  uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
-  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-  return z ^ (z >> 31);
+void matrix_fill_random_rng(matrix *m, double min, double max, rng_t *rng) {
+  if (m == NULL || rng == NULL) {
+    return;
+  }
+  double *restrict data_ptr = m->data;
+  const size_t total_elements = (size_t)m->rows * m->cols;
+  for (size_t i = 0; i < total_elements; i++) {
+    data_ptr[i] = rng_uniform_range(rng, min, max);
+  }
 }
 
 void matrix_fill_random(matrix *m, double min, double max) {
   if (m == NULL) {
     return;
   }
-  double *restrict data_ptr = m->data;
-  const size_t total_elements = (size_t)m->rows * m->cols;
-  const double range = max - min;
-
-  static _Atomic uint64_t seed_counter = 0;
-  const uint64_t base_time = (uint64_t)time(NULL);
-
-#pragma omp parallel if (total_elements > 32768)
-  {
-    uint64_t id =
-        atomic_fetch_add_explicit(&seed_counter, 1ULL, memory_order_relaxed);
-    uint64_t seed =
-        base_time ^ (id * 0x9e3779b97f4a7c15ULL) ^ (uint64_t)(uintptr_t)&seed;
-    seed = splitmix64(&seed);
-
-#pragma omp for schedule(static)
-    for (size_t i = 0; i < total_elements; i++) {
-      double u = (double)(splitmix64(&seed) >> 11) * 0x1.0p-53;
-      data_ptr[i] = min + u * range;
-    }
-  }
+  rng_t rng;
+  rng_seed(&rng, rng_auto_seed());
+  matrix_fill_random_rng(m, min, max, &rng);
 }
 
 bool matrix_copy(const matrix *src, matrix *dest) {
@@ -303,55 +279,63 @@ static bool multiply_block(const matrix *a, const matrix *b, matrix *result) {
   const uint32_t rows_A = a->rows;
   const uint32_t cols_A = a->cols;
   const uint32_t cols_B = b->cols;
+  int alloc_failed = 0;
 
-#pragma omp parallel for collapse(2)                                           \
-    schedule(static) if ((size_t)rows_A * cols_B > 65536u)
-  for (uint32_t ii = 0; ii < rows_A; ii += MC) {
-    for (uint32_t jj = 0; jj < cols_B; jj += NC) {
-      double PackA[MR * KC] __attribute__((aligned(64)));
-      double PackB[NC * KC] __attribute__((aligned(64)));
+#pragma omp parallel if ((size_t)rows_A * cols_B > 65536u)
+  {
+    double *PackA = (double *)aligned_malloc_portable(
+        (size_t)MR * KC * sizeof(double), ML_DEFAULT_ALIGNMENT);
+    double *PackB = (double *)aligned_malloc_portable(
+        (size_t)NC * KC * sizeof(double), ML_DEFAULT_ALIGNMENT);
 
-      const uint32_t rows_remaining = rows_A - ii;
-      const uint32_t cols_remaining = cols_B - jj;
+    if (PackA == NULL || PackB == NULL) {
+#pragma omp atomic
+      alloc_failed += 1;
+    } else {
+#pragma omp for collapse(2) schedule(static)
+      for (uint32_t ii = 0; ii < rows_A; ii += MC) {
+        for (uint32_t jj = 0; jj < cols_B; jj += NC) {
+          const uint32_t rows_remaining = rows_A - ii;
+          const uint32_t cols_remaining = cols_B - jj;
+          const uint32_t row_max = (rows_remaining < MC) ? rows_A : ii + MC;
+          const uint32_t col_max = (cols_remaining < NC) ? cols_B : jj + NC;
 
-      const uint32_t row_max = (rows_remaining < MC) ? rows_A : ii + MC;
+          for (uint32_t kk = 0; kk < cols_A; kk += KC) {
+            const uint32_t k_remaining = cols_A - kk;
+            const uint32_t k_eff = (k_remaining < KC) ? k_remaining : KC;
 
-      const uint32_t col_max = (cols_remaining < NC) ? cols_B : jj + NC;
+            for (uint32_t j = jj; j < col_max; j += NR) {
+              const uint32_t nr_eff = ((col_max - j) < NR) ? (col_max - j) : NR;
+              double *restrict packed_b_panel = PackB + (size_t)(j - jj) * KC;
 
-      for (uint32_t kk = 0; kk < cols_A; kk += KC) {
-        const uint32_t k_remaining = cols_A - kk;
+              pack_B(B + (size_t)kk * cols_B + j, packed_b_panel, nr_eff, k_eff,
+                     cols_B);
+            }
 
-        const uint32_t k_eff = (k_remaining < KC) ? k_remaining : KC;
+            for (uint32_t i = ii; i < row_max; i += MR) {
+              const uint32_t mr_eff = ((row_max - i) < MR) ? (row_max - i) : MR;
+              pack_A(A + (size_t)i * cols_A + kk, PackA, mr_eff, k_eff, cols_A);
 
-        for (uint32_t j = jj; j < col_max; j += NR) {
-          const uint32_t nr_eff = ((col_max - j) < NR) ? (col_max - j) : NR;
+              for (uint32_t j = jj; j < col_max; j += NR) {
+                const uint32_t nr_eff =
+                    ((col_max - j) < NR) ? (col_max - j) : NR;
+                const double *restrict packed_b_panel =
+                    PackB + (size_t)(j - jj) * KC;
 
-          double *restrict packed_b_panel = PackB + (size_t)(j - jj) * KC;
-
-          pack_B(B + (size_t)kk * cols_B + j, packed_b_panel, nr_eff, k_eff,
-                 cols_B);
-        }
-
-        for (uint32_t i = ii; i < row_max; i += MR) {
-          const uint32_t mr_eff = ((row_max - i) < MR) ? (row_max - i) : MR;
-
-          pack_A(A + (size_t)i * cols_A + kk, PackA, mr_eff, k_eff, cols_A);
-
-          for (uint32_t j = jj; j < col_max; j += NR) {
-            const uint32_t nr_eff = ((col_max - j) < NR) ? (col_max - j) : NR;
-
-            const double *restrict packed_b_panel =
-                PackB + (size_t)(j - jj) * KC;
-
-            micro_mult(PackA, packed_b_panel, C + (size_t)i * cols_B + j, k_eff,
-                       cols_B, mr_eff, nr_eff, kk == 0);
+                micro_mult(PackA, packed_b_panel, C + (size_t)i * cols_B + j,
+                           k_eff, cols_B, mr_eff, nr_eff, kk == 0);
+              }
+            }
           }
         }
       }
     }
+
+    aligned_free_portable(PackA);
+    aligned_free_portable(PackB);
   }
 
-  return true;
+  return alloc_failed == 0;
 }
 
 bool matrix_mult(const matrix *a, const matrix *b, matrix *result) {
@@ -443,10 +427,7 @@ matrix *matrix_sum_rows(const matrix *m) {
   const double *restrict data_ptr = m->data;
   const uint32_t rows = m->rows;
   const uint32_t cols = m->cols;
-  const size_t total_elements = (size_t)rows * cols;
 
-#pragma omp parallel for reduction(+ : result_ptr[ : cols])                    \
-    schedule(static) if (total_elements > 32768)
   for (uint32_t r = 0; r < rows; r++) {
     const size_t offset = (size_t)r * cols;
     for (uint32_t c = 0; c < cols; c++) {

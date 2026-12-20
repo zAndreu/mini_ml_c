@@ -106,24 +106,10 @@ static inline void compute_db(const matrix *dZ, matrix *db) {
 
   memset(p_db, 0, (size_t)cols * sizeof(double));
 
-#pragma omp parallel if ((size_t)rows * cols > 256)
-  {
-    double *local_db = (double *)calloc(cols, sizeof(double));
-    if (local_db != NULL) {
-#pragma omp for schedule(static)
-      for (uint32_t r = 0; r < rows; r++) {
-        const size_t offset = (size_t)r * cols;
-        for (uint32_t c = 0; c < cols; c++) {
-          local_db[c] += p_dZ[offset + c];
-        }
-      }
-#pragma omp critical
-      {
-        for (uint32_t c = 0; c < cols; c++) {
-          p_db[c] += local_db[c];
-        }
-      }
-      free(local_db);
+  for (uint32_t r = 0; r < rows; r++) {
+    const size_t offset = (size_t)r * cols;
+    for (uint32_t c = 0; c < cols; c++) {
+      p_db[c] += p_dZ[offset + c];
     }
   }
 }

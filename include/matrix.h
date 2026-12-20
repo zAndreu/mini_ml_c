@@ -1,15 +1,16 @@
-#include <stdint.h>
-#include <stdbool.h>
-#include <stddef.h>
-
 #ifndef MATRIX_H
 #define MATRIX_H
 
-typedef struct
-{
-    uint32_t rows;
-    uint32_t cols;
-    double *data;
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "rng.h"
+
+typedef struct {
+  uint32_t rows;
+  uint32_t cols;
+  double *data;
 } matrix;
 
 // Constructor y destructor
@@ -22,6 +23,7 @@ void matrix_set(matrix *m, uint32_t row, uint32_t col, double value);
 
 void matrix_fill(matrix *m, double value);
 void matrix_fill_random(matrix *m, double min, double max);
+void matrix_fill_random_rng(matrix *m, double min, double max, rng_t *rng);
 bool matrix_copy(const matrix *src, matrix *dest);
 
 // Operaciones con las matrices
@@ -44,4 +46,3 @@ void matrix_print(const matrix *m);
 size_t matrix_size(const matrix *m);
 
 #endif // MATRIX_H
-       // End of file
