@@ -15,7 +15,9 @@ add_library(mini_ml STATIC
     src/matrix.c
     src/mini_ml.c
     src/rng.c
+    src/memory.c
 )
+
 target_include_directories(mini_ml PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 if(ML_USE_FLOAT)
