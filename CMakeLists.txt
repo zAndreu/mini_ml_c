@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(mini_ml_c VERSION 1.0.0 LANGUAGES C)
+project(mini_ml_c VERSION 1.1.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -70,3 +70,7 @@ foreach(test_name IN LISTS ML_TEST_NAMES)
   target_link_libraries(${test_name} PRIVATE mini_ml)
   add_test(NAME ${test_name} COMMAND ${test_name})
 endforeach()
+
+add_executable(test_core test/test_score.c)
+target_link_libraries(test_core PRIVATE mini_ml)
+add_test(NAME test_core COMMAND test_core)

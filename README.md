@@ -5,7 +5,11 @@ dependencias externas de machine learning. El proyecto implementa y documenta en
 bajo nivel la gestión de memoria alineada, la multiplicación matricial por
 bloques con OpenMP, la retropropagación y los optimizadores de primer orden.
 
-## Características (v1.0.0)
+## Características (v1.1.0)
+
+Memoria y utilidades de bajo nivel (include/memory.h, src/memory.c): reserva/liberación alineada portable a 64 bytes (posix_memalign, _aligned_malloc, aligned_alloc) con comprobación de overflow y arena allocator por bloques con arena_reset y registro de pico de uso (peak_used).
+
+PRNG determinista (include/rng.h, src/rng.c): generador xoshiro256** inicializado con splitmix64, derivación de streams (rng_derive), distribución uniforme y shuffle Fisher-Yates sin sesgo.
 
 ### Álgebra lineal (`include/matrix.h`, `src/matrix.c`)
 
@@ -45,18 +49,23 @@ bloques con OpenMP, la retropropagación y los optimizadores de primer orden.
 .
 ├── include/
 │   ├── matrix.h                 # API pública de matrices
-│   └── mini_ml.h                # API pública del modelo neuronal
+│   ├── mini_ml.h                # API pública del modelo neuronal
+│   ├── matrix.c                 # Operaciones matriciales y kernels bloqueados
+│   └── rng.h
 ├── src/
 │   ├── main.c                   # Punto de entrada / prueba de multiplicación
 │   ├── matrix.c                 # Operaciones matriciales y kernels bloqueados
-│   └── mini_ml.c                # Activaciones, pérdidas, backprop y optimizadores
+│   ├── mini_ml.c                # Activaciones, pérdidas, backprop y optimizadores
+│   ├── memory.c
+│   └── rng.c
 ├── test/
 │   ├── test_scalar.c
 │   ├── test_linear_matrix.c
 │   ├── test_multi_linear_matrix.c
 │   ├── test_logistic_matrix.c
 │   ├── test_neuronal_network.c
-│   └── test_nn_funciones.c
+│   ├── test_nn_funciones.c
+│   └── test_score.c
 ├── CMakeLists.txt
 ├── .gitignore
 ├── LICENSE
@@ -86,12 +95,12 @@ Compila y ejecuta `build/main` (en `v1.0.0`, `src/main.c` crea dos matrices de
 
 ### Opciones de CMake
 
-| Opción | Valor por defecto | Descripción |
-| --- | --- | --- |
-| `ML_OPENMP` | `ON` | Habilita paralelismo con OpenMP. |
-| `ML_SANITIZE` | `OFF` | Compila con `-g -O0 -fno-omit-frame-pointer` y AddressSanitizer + UndefinedBehaviorSanitizer (desactiva OpenMP automáticamente). |
-| `ML_NATIVE` | `ON` | Añade `-march=native` en compilación release. |
-| `ML_USE_FLOAT` | `OFF` | Define `ML_USE_FLOAT` (preparado para futuro soporte de `float`; |
+| Opción         | Valor por defecto | Descripción                                                                                                                      |
+| -------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `ML_OPENMP`    | `ON`              | Habilita paralelismo con OpenMP.                                                                                                 |
+| `ML_SANITIZE`  | `OFF`             | Compila con `-g -O0 -fno-omit-frame-pointer` y AddressSanitizer + UndefinedBehaviorSanitizer (desactiva OpenMP automáticamente). |
+| `ML_NATIVE`    | `ON`              | Añade `-march=native` en compilación release.                                                                                    |
+| `ML_USE_FLOAT` | `OFF`             | Define `ML_USE_FLOAT` (preparado para futuro soporte de `float`;                                                                 |
 
 ### Modo depuración (Sanitizers)
 
@@ -110,18 +119,18 @@ Cada archivo de `test/` se registra como un ejecutable independiente en CTest:
 
 ```sh
 # Compilar y ejecutar un único test
-cmake --build build --target test_nn_funciones -j
-ctest --test-dir build -R '^test_nn_funciones\$' --output-on-failure
+cmake --build build --target test_core -j
+ctest --test-dir build -R '^test_core$' --output-on-failure
 
 # Ejecutar un test con sanitizers
-cmake --build build-san --target test_nn_funciones -j
-./build-san/test_nn_funciones
+cmake --build build-san --target test_core -j
+./build-san/test_core
 
 # Ejecutar toda la batería de tests
 ctest --test-dir build --output-on-failure
 ```
 
-Sustituye `test_nn_funciones` por cualquiera de los targets disponibles:
+Sustituye `test_core` por cualquiera de los targets disponibles:
 `test_scalar`, `test_linear_matrix`, `test_multi_linear_matrix`,
 `test_logistic_matrix`, `test_neuronal_network` o `test_nn_funciones`.
 
@@ -146,11 +155,11 @@ rm -rf build build-san
 
 ### Matrices (`include/matrix.h`)
 
-| Categoría | Funciones |
-| --- | --- |
-| Ciclo de vida | `matrix_create`, `matrix_free` |
-| Acceso e inicialización | `matrix_get`, `matrix_set`, `matrix_fill`, `matrix_fill_random`, `matrix_copy` |
-| Álgebra lineal | `matrix_add`, `matrix_sub`, `matrix_mult_scalar`, `matrix_mult`, `matrix_transpose`, `matrix_hadamard` |
+| Categoría                | Funciones                                                                                                                       |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| Ciclo de vida            | `matrix_create`, `matrix_free`                                                                                                  |
+| Acceso e inicialización  | `matrix_get`, `matrix_set`, `matrix_fill`, `matrix_fill_random`, `matrix_copy`                                                  |
+| Álgebra lineal           | `matrix_add`, `matrix_sub`, `matrix_mult_scalar`, `matrix_mult`, `matrix_transpose`, `matrix_hadamard`                          |
 | Reducciones y utilidades | `matrix_sum_rows`, `matrix_add_row_vector`, `matrix_apply_function`, `matrix_sum`, `matrix_mean`, `matrix_print`, `matrix_size` |
 
 ```c
